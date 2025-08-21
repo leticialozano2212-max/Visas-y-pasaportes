@@ -1,0 +1,118 @@
+// backend/index.js
+// Bot de citas con cumplimiento: SIN evadir captchas, SIN romper Términos.
+// Requiere intervención humana para resolver CAPTCHA y login cuando aplique.
+// Despliegue sugerido: Render/Railway (free) o Vercel Functions (adaptar a serverless).
+
+import express from 'express'
+import cors from 'cors'
+import dotenv from 'dotenv'
+import cron from 'node-cron'
+import { chromium } from 'playwright'
+
+dotenv.config()
+
+const app = express()
+app.use(cors())
+app.use(express.json())
+
+// En memoria (puedes cambiar a DB)
+let lastAvailability = { checkedAt: null, items: [] }
+let browser = null
+let context = null
+let page = null
+
+// === Utilidades ===
+async function ensureBrowser(headless = true) {
+  if (!browser) {
+    browser = await chromium.launch({ headless })
+    context = await browser.newContext({ viewport: { width: 1366, height: 900 } })
+    page = await context.newPage()
+  }
+  return { browser, context, page }
+}
+
+async function loginWithHumanIfNeeded(page) {
+  // ⚠️ IMPORTANTE: Ajusta las URLs y selectores reales del portal oficial que uses.
+  // Respeta sus Términos. No automatices resolución de captcha.
+  await page.goto(process.env.PORTAL_URL, { waitUntil: 'domcontentloaded' })
+
+  // Si el portal muestra captcha/login, mostramos instrucciones en consola y esperamos.
+  console.log('\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━')
+  console.log('⚠️ Acción requerida: inicia sesión manualmente y resuelve el CAPTCHA en la ventana del navegador.')
+  console.log('Cuando veas el dashboard/agenda, presiona ENTER en la terminal para continuar.')
+  console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n')
+}
+
+async function readAvailability(page) {
+  // 🔧 EJEMPLO: navega a sección de citas y extrae fechas/ciudades si están visibles
+  // Debes adaptar selectores a la UI real.
+  // Ejemplo de estructura de resultado esperada por el frontend
+  const items = []
+  // ... tu lógica de scraping segura aquí (sin burlar protecciones) ...
+  // Placeholder de demostración:
+  items.push({ ciudad: 'Guadalajara', fecha: '2025-09-02' })
+  items.push({ ciudad: 'Monterrey', fecha: '2025-09-10' })
+  return items
+}
+
+async function checkPortalOnce() {
+  try {
+    const { page } = await ensureBrowser(process.env.HEADLESS !== 'false')
+
+    // Si no hay sesión válida, solicitar intervención humana una sola vez por sesión
+    if (!(await page.title()).includes('Agenda')) {
+      await loginWithHumanIfNeeded(page)
+      // Esperar ENTER del operador para continuar una vez que haya iniciado sesión
+      await new Promise((resolve) => {
+        process.stdin.once('data', resolve)
+      })
+    }
+
+    const items = await readAvailability(page)
+    lastAvailability = { checkedAt: new Date().toISOString(), items }
+    console.log('✔ Disponibilidad actualizada:', lastAvailability)
+    return lastAvailability
+  } catch (err) {
+    console.error('Error checking portal', err)
+    return lastAvailability
+  }
+}
+
+// === API ===
+app.get('/api/check-citas', async (_req, res) => {
+  const data = await checkPortalOnce()
+  res.json(data)
+})
+
+app.get('/api/status', (_req, res) => {
+  res.json({ running: true, checkedAt: lastAvailability.checkedAt, count: lastAvailability.items.length })
+})
+
+// Programa una verificación cada 30 minutos (ajustable, respeta TOS y límites)
+cron.schedule('*/30 * * * *', async () => {
+  console.log('⏱ Ejecutando verificación programada…')
+  await checkPortalOnce()
+})
+
+// Arranque del servidor
+const PORT = process.env.PORT || 8080
+app.listen(PORT, () => console.log(`API lista en http://localhost:${PORT}`))
+
+/*
+.env ejemplo (colócalo en /backend/.env):
+PORT=8080
+PORTAL_URL=https://ejemplo.portal-oficial.com/login
+HEADLESS=false
+
+Despliegue en Render/Railway:
+- Node 18+
+- Comando build: (vacío)
+- Comando start: node index.js
+- Variables de entorno: PORT, PORTAL_URL, HEADLESS
+
+⚖️ Cumplimiento y buenas prácticas:
+- No uses proxies ni técnicas para burlar bloqueos o captchas.
+- Respeta robots.txt y los Términos del portal.
+- Limita la frecuencia (≥ 30 min) y usa intervención humana para login/captcha.
+- Si el portal ofrece notificaciones oficiales o APIs, prefiérelas sobre scraping.
+*/
